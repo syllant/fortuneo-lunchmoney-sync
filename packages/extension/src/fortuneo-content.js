@@ -281,6 +281,8 @@ async function fetchApi(env, path, query = {}) {
       else if (response.ok && /json/i.test(response.headers.get("content-type") ?? "")) {
         return { path: `${url.pathname}${url.search}`, text: await response.text() };
       } else lastCode = response.ok ? "FORTUNEO_API_NON_JSON" : `FORTUNEO_API_HTTP_${response.status}`;
+      // A missing resource (e.g. a card operation without details) stays missing: retrying only slows the read.
+      if (response.status === 404) break;
     } catch {
       apiIssues.network = (apiIssues.network ?? 0) + 1;
       lastCode = "FORTUNEO_API_READ_FAILED";

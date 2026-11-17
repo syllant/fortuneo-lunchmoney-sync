@@ -247,6 +247,16 @@ describe("settled card detail collection", () => {
     expect(fetchDetailApi).toHaveBeenCalledTimes(2);
   });
 
+  it.each([[404, 1], [500, 3]])("requests a Fortuneo API path that returns HTTP %i %i time(s)", async (status, requests) => {
+    const fetchApi = content.slice(content.indexOf("async function fetchApi("), content.indexOf("async function enrichTransactionPayload("));
+    const fetch = vi.fn(async () => ({ ok: false, status, headers: new Headers() }));
+    const result = runInNewContext(`${fetchApi}\nfetchApi({ apigeeUrl: "https://api.example.test", apigeeApiKey: "key" }, "/card-api/v1/detail")`, {
+      URL, AbortSignal, fetch, apiIssues: {}, setTimeout: (callback: () => void) => callback(),
+    });
+    await expect(result).rejects.toThrow(`FORTUNEO_API_HTTP_${status}`);
+    expect(fetch).toHaveBeenCalledTimes(requests);
+  });
+
   it("keeps only the identifiers and purchase fields needed for reconciliation", async () => {
     const fetchDetailApi = vi.fn().mockResolvedValue({ text: JSON.stringify({ ...detail("world", "op"), privateField: "discard", merchant: { name: "Bookshop", merchantId: "discard" } }) });
     const result = await runInNewContext(`${enrichment}\n${helpers}\nenrichTransactionPayload({}, payload, settledCardDetailPath, new Map())`, {

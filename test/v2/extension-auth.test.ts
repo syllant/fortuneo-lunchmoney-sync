@@ -1029,6 +1029,43 @@ describe("Fortuneo SMS code challenge", () => {
     }
   });
 
+  it("fails right away when the Fortuneo tab is closed during a read instead of waiting for the timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const readSource = source.slice(source.indexOf("async function readAndForwardSnapshot("), source.indexOf("function advanceFortuneoAccount("));
+      const sync = { requestId: "sync-1", collecting: false, settledAfterChallenge: true, observedPages: new Set(), resourceCandidates: 0, payloads: [], port: { disconnect: vi.fn() }, dryRun: false, authTrace: [] };
+      const events: Array<[string, Record<string, unknown>]> = [];
+      const setUi = vi.fn();
+      let first = true;
+      const context = {
+        activeSync: sync as unknown, Date, setTimeout, MAX_READ_INTERRUPTIONS: 2, FORTUNEO_COLLECTOR_VERSION: 17,
+        getOrCreateFortuneoTab: async () => ({ tab: { id: 42, url: "account" }, created: false }),
+        waitForFortuneoTabReady: vi.fn(),
+        chrome: { tabs: { get: async () => {
+          if (first) { first = false; return { url: "account", status: "complete" }; }
+          throw new Error("No tab with id: 42.");
+        } } },
+        isFortuneoAccountUrl: (url: string) => url === "account", fortuneoAccountIdentity: () => null, clearAuthFallback: vi.fn(),
+        fortuneoPageKind: () => "other", fortuneoPathShape: () => "unknown", setUi,
+        traceAuth: (_sync: unknown, event: string, details: Record<string, unknown>) => { events.push([event, details]); },
+        crypto: { randomUUID: () => "collection-1" }, FORTUNEO_COLLECT_MESSAGE: "collect",
+        sendFortuneoMessage: async () => ({ ok: false, error: "FORTUNEO_TAB_NAVIGATING", collectorVersion: 17 }),
+        collectAndForwardSnapshot: vi.fn(), stopFortuneoCapture: vi.fn(), clearFortuneoWait: vi.fn(),
+        syncFailureLabel: () => "label",
+      };
+      await runInNewContext(`${readSource}\nreadAndForwardSnapshot("sync-1")`, context);
+      expect(events.map(([event]) => event)).not.toContain("read-interrupted");
+      expect(events.find(([event]) => event === "collection-error")?.[1]).toMatchObject({ result: "FORTUNEO_TAB_CLOSED" });
+      expect(context.activeSync).toBeNull();
+      expect(sync.port.disconnect).toHaveBeenCalled();
+      expect(setUi).toHaveBeenLastCalledWith("review", expect.stringContaining("Fortuneo tab was closed"), ["FORTUNEO_TAB_CLOSED"], null, "sync", []);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(context.collectAndForwardSnapshot).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reads the next account from the current page instead of loading its page", async () => {
     const readSource = source.slice(source.indexOf("async function readAndForwardSnapshot("), source.indexOf("async function sendFortuneoMessage("));
     const first = "https://mabanque.fortuneo.fr/mon-espace/banque/livret-a/saving/solde";

@@ -590,17 +590,24 @@ async function readAndForwardSnapshot(requestId) {
   if (response?.collectorVersion !== FORTUNEO_COLLECTOR_VERSION) response = { ok: false, error: response?.error ?? "FORTUNEO_CONTENT_UNAVAILABLE" };
   if (!response?.ok) {
     activeSync.collecting = false;
-    const code = response?.error ?? "FORTUNEO_READ_FAILED";
+    let code = response?.error ?? "FORTUNEO_READ_FAILED";
+    let current = null;
+    if (code === "FORTUNEO_TAB_NAVIGATING") {
+      current = await chrome.tabs.get(tab.id).catch(() => null);
+      if (activeSync !== collecting) return;
+      // A closed tab also drops the read's message channel: there is no page left to follow, so
+      // fail now instead of waiting silently for the 60-second timeout.
+      if (!current) code = "FORTUNEO_TAB_CLOSED";
+    }
     if (code === "FORTUNEO_TAB_NAVIGATING" && (activeSync.readInterruptions ?? 0) < MAX_READ_INTERRUPTIONS) {
       // Fortuneo can move the tab during a read (e.g. to its "new customer space" page shortly after
       // signing in). Follow it and read again once the account page is back, instead of failing.
       const interrupted = activeSync;
       interrupted.readInterruptions = (interrupted.readInterruptions ?? 0) + 1;
       interrupted.waitingForFortuneo = true;
-      const current = await chrome.tabs.get(tab.id).catch(() => null);
       traceAuth(interrupted, "read-interrupted", { attempt: interrupted.readInterruptions, page: fortuneoPageKind(current?.url), path: fortuneoPathShape(current?.url) });
       await setUi("running", "Fortuneo changed page during the read; resuming…", []);
-      if (current && activeSync === interrupted) {
+      if (activeSync === interrupted) {
         setTimeout(() => { if (activeSync === interrupted && !interrupted.collecting) void collectAndForwardSnapshot(requestId); }, 1_500);
       }
       return;
@@ -660,7 +667,9 @@ async function readAndForwardSnapshot(requestId) {
       ? "Fortuneo accepted the code but refused the data read. The extension did not sign in again, to avoid another SMS. Reload the Fortuneo account page, then sync again. Copy diagnostics to report it."
       : code === "FORTUNEO_TAB_NAVIGATING" && pageAfterFailure === "login"
         ? "Fortuneo ended its session while the extension was reading it: the tab went back to the sign-in page. Copy diagnostics to report it."
-        : syncFailureLabel({ message: code, diagnostic: response?.diagnostic }, "the Fortuneo data read");
+        : code === "FORTUNEO_TAB_CLOSED"
+          ? "The Fortuneo tab was closed while the extension was reading it. Leave it open until the sync finishes, then sync again."
+          : syncFailureLabel({ message: code, diagnostic: response?.diagnostic }, "the Fortuneo data read");
     await setUi("review", failureMessage, [code], null, failed.dryRun ? "preview" : "sync", failed.authTrace);
     return;
   }
