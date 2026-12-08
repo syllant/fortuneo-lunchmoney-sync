@@ -467,8 +467,33 @@ async function readAndForwardSnapshot(requestId) {
   activeSync.fortuneoTabId = tab.id ?? null;
   traceAuth(activeSync, "tab-selected", { page: fortuneoPageKind(tab.url) });
   if (tab.id === undefined) throw new Error("FORTUNEO_TAB_UNAVAILABLE");
-  await waitForFortuneoTabReady(tab.id, fortuneoTab.created);
+  let loaded = true;
+  try {
+    await waitForFortuneoTabReady(tab.id, fortuneoTab.created);
+  } catch (error) {
+    if (!/FORTUNEO_TAB_LOAD_TIMEOUT/.test(error instanceof Error ? error.message : String(error))) throw error;
+    loaded = false;
+  }
   if (!activeSync || activeSync.requestId !== requestId) return;
+  if (!loaded) {
+    // A slow page (e.g. a network still waking up with the computer) is not a failure: keep waiting
+    // for the tab to load; the sync's own 60-second timeout still applies.
+    const slow = activeSync;
+    slow.collecting = false;
+    slow.waitingForFortuneo = true;
+    slow.fortuneoLoadSlow = true;
+    const current = await chrome.tabs.get(tab.id).catch(() => null);
+    if (activeSync !== slow) return;
+    traceAuth(slow, "tab-load-slow", { page: fortuneoPageKind(current?.url), status: current?.status ?? "closed" });
+    if (!current) throw new Error(`No tab with id: ${tab.id}.`);
+    await setUi("running", "Waiting for the Fortuneo page to load…", []);
+    // A tab that is no longer loading sends no further "complete" event: look again shortly.
+    if (current.status !== "loading" && activeSync === slow) {
+      setTimeout(() => { if (activeSync === slow && !slow.collecting) void collectAndForwardSnapshot(requestId); }, 1_500);
+    }
+    return;
+  }
+  activeSync.fortuneoLoadSlow = false;
   const readyTab = await chrome.tabs.get(tab.id);
   if (readyTab.status === "loading") {
     activeSync.collecting = false;
@@ -936,7 +961,9 @@ function scheduleSyncTimeout(sync) {
         ? "Sync stopped after 60 seconds without progress while processing Lunch Money. Some changes may already have been applied. Preview again before resuming."
         : timerDelayMs >= SYNC_IDLE_TIMEOUT_MS
           ? `Sync interrupted; the timeout check ran ${Math.round(timerDelayMs / 1000)} seconds late. The browser or computer may have been suspended. Sync again. ${fortuneoDetectionSummary(sync)}`
-          : `Sync stopped after 60 seconds without progress. ${fortuneoDetectionSummary(sync)}`;
+          : sync.fortuneoLoadSlow
+            ? "The Fortuneo page did not finish loading within 60 seconds. Check the internet connection, then sync again."
+            : `Sync stopped after 60 seconds without progress. ${fortuneoDetectionSummary(sync)}`;
     traceAuth(sync, "sync-timeout", { waitingForAuthentication: sync.waitingForAuthentication, timerDelayMs });
     void setUi("review", message, sync.waitingForAuthentication ? [] : ["SYNC_TIMEOUT"], null, sync.dryRun ? "preview" : "sync", sync.authTrace);
   }, remaining);

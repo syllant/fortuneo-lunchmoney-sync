@@ -1066,6 +1066,54 @@ describe("Fortuneo SMS code challenge", () => {
     }
   });
 
+  it("keeps waiting when the Fortuneo tab is slow to load instead of failing the sync", async () => {
+    vi.useFakeTimers();
+    try {
+      const readSource = source.slice(source.indexOf("async function readAndForwardSnapshot("), source.indexOf("function advanceFortuneoAccount("));
+      const sync = { requestId: "sync-1", collecting: false, port: { disconnect: vi.fn() } };
+      const events: Array<[string, Record<string, unknown>]> = [];
+      const setUi = vi.fn();
+      let status = "loading";
+      const context = {
+        activeSync: sync as unknown, setTimeout,
+        getOrCreateFortuneoTab: async () => ({ tab: { id: 42, url: "" }, created: true }),
+        waitForFortuneoTabReady: async () => { throw new Error("FORTUNEO_TAB_LOAD_TIMEOUT"); },
+        chrome: { tabs: { get: async () => ({ url: "", status }) } },
+        fortuneoPageKind: () => "other", setUi, sendFortuneoMessage: vi.fn(), collectAndForwardSnapshot: vi.fn(),
+        traceAuth: (_sync: unknown, event: string, details: Record<string, unknown>) => { events.push([event, details]); },
+      };
+      await runInNewContext(`${readSource}\nreadAndForwardSnapshot("sync-1")`, context);
+      expect(context.activeSync).toBe(sync);
+      expect(sync).toMatchObject({ collecting: false, waitingForFortuneo: true, fortuneoLoadSlow: true });
+      expect(events.find(([event]) => event === "tab-load-slow")?.[1]).toMatchObject({ page: "other", status: "loading" });
+      expect(context.sendFortuneoMessage).not.toHaveBeenCalled();
+      expect(sync.port.disconnect).not.toHaveBeenCalled();
+      // Still loading: the tab's own "complete" event resumes the sync, not a timer.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(context.collectAndForwardSnapshot).not.toHaveBeenCalled();
+
+      // Finished loading between the timeout and the check: no event will follow, so look again.
+      status = "complete";
+      await runInNewContext(`${readSource}\nreadAndForwardSnapshot("sync-1")`, context);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(context.collectAndForwardSnapshot).toHaveBeenCalledWith("sync-1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("explains a Fortuneo page that never loaded when the sync times out", () => {
+    const setUi = vi.fn();
+    const sync = { deadlineAt: Date.now(), port: { disconnect: vi.fn() }, fortuneoLoadSlow: true, waitingForAuthentication: false, dryRun: false, authTrace: [] };
+    const context = {
+      sync, activeSync: sync as unknown, Date, Math, SYNC_IDLE_TIMEOUT_MS: 60_000, setUi,
+      setTimeout: (callback: () => void) => { callback(); return 1; },
+      clearFortuneoWait: vi.fn(), stopFortuneoCapture: vi.fn(), traceAuth: vi.fn(), fortuneoDetectionSummary: () => "",
+    };
+    runInNewContext(`${syncTimeoutSource}\nscheduleSyncTimeout(sync)`, context);
+    expect(setUi).toHaveBeenCalledWith("review", expect.stringContaining("Fortuneo page did not finish loading"), ["SYNC_TIMEOUT"], null, "sync", []);
+  });
+
   it("reads the next account from the current page instead of loading its page", async () => {
     const readSource = source.slice(source.indexOf("async function readAndForwardSnapshot("), source.indexOf("async function sendFortuneoMessage("));
     const first = "https://mabanque.fortuneo.fr/mon-espace/banque/livret-a/saving/solde";
