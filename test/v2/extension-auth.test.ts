@@ -578,7 +578,7 @@ it("reports collection exceptions from tab events as terminal sync failures", as
   const error = new SyntaxError("private response");
   const failActiveSync = vi.fn();
   await runInNewContext(`${collectorSource}\ncollectAndForwardSnapshot("sync-1")`, {
-    readAndForwardSnapshot: vi.fn().mockRejectedValue(error), failActiveSync,
+    readAndForwardSnapshot: vi.fn().mockRejectedValue(error), failActiveSync, chromeErrorCode: () => "UNEXPECTED_ERROR",
   });
   expect(failActiveSync).toHaveBeenCalledWith("sync-1", error);
 });
@@ -947,6 +947,41 @@ describe("Fortuneo SMS code challenge", () => {
     expect(code).toBe("FORTUNEO_TAB_NAVIGATING");
   });
 
+  it("recognizes Chrome's error page shown instead of Fortuneo", () => {
+    const code = runInNewContext(`${internalErrorSource}\nchromeErrorCode(new Error(message))`, {
+      message: "Frame with ID 0 is showing error page",
+      safeCode: () => "UNEXPECTED_ERROR",
+    });
+    expect(code).toBe("FORTUNEO_PAGE_UNREACHABLE");
+  });
+
+  it("reloads a Fortuneo tab showing an error page instead of failing the sync", async () => {
+    vi.useFakeTimers();
+    try {
+      const collectSource = source.slice(source.indexOf("async function collectAndForwardSnapshot("), source.indexOf("async function readAndForwardSnapshot("));
+      const sync = { requestId: "sync-1", collecting: true, fortuneoTabId: 42 };
+      const events: Array<[string, Record<string, unknown>]> = [];
+      const reload = vi.fn().mockResolvedValue(undefined);
+      const failActiveSync = vi.fn();
+      const context = {
+        activeSync: sync as unknown, setTimeout, FORTUNEO_UNREACHABLE_RETRY_MS: 5_000, failActiveSync, setUi: vi.fn(),
+        readAndForwardSnapshot: async () => { throw new Error("Frame with ID 0 is showing error page"); },
+        chromeErrorCode: () => "FORTUNEO_PAGE_UNREACHABLE", chrome: { tabs: { reload } },
+        traceAuth: (_sync: unknown, event: string, details: Record<string, unknown>) => { events.push([event, details]); },
+      };
+      await runInNewContext(`${collectSource}\ncollectAndForwardSnapshot("sync-1")`, context);
+      expect(failActiveSync).not.toHaveBeenCalled();
+      expect(context.activeSync).toBe(sync);
+      expect(sync).toMatchObject({ collecting: false, waitingForFortuneo: true, fortuneoLoadSlow: true });
+      expect(events.find(([event]) => event === "page-unreachable")?.[1]).toMatchObject({ attempt: 1 });
+      expect(reload).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(reload).toHaveBeenCalledWith(42);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets the account page settle after a code before reading it", async () => {
     vi.useFakeTimers();
     try {
@@ -1111,7 +1146,7 @@ describe("Fortuneo SMS code challenge", () => {
       clearFortuneoWait: vi.fn(), stopFortuneoCapture: vi.fn(), traceAuth: vi.fn(), fortuneoDetectionSummary: () => "",
     };
     runInNewContext(`${syncTimeoutSource}\nscheduleSyncTimeout(sync)`, context);
-    expect(setUi).toHaveBeenCalledWith("review", expect.stringContaining("Fortuneo page did not finish loading"), ["SYNC_TIMEOUT"], null, "sync", []);
+    expect(setUi).toHaveBeenCalledWith("review", expect.stringContaining("Fortuneo could not be loaded within 60 seconds"), ["SYNC_TIMEOUT"], null, "sync", []);
   });
 
   it("reads the next account from the current page instead of loading its page", async () => {

@@ -15,6 +15,8 @@ const FORTUNEO_CHALLENGE_TIMEOUT_MS = 5 * 60_000;
 const FORTUNEO_CHALLENGE_KINDS = ["sms-code", "security-challenge"];
 const POST_CHALLENGE_SETTLE_MS = 4_000;
 const MAX_READ_INTERRUPTIONS = 2;
+// Chrome shows its own error page when Fortuneo cannot be reached (e.g. no network yet): reload it this often.
+const FORTUNEO_UNREACHABLE_RETRY_MS = 5_000;
 // Fortuneo may ask for an SMS code at sign-in, so automatic syncs start only while someone is at the computer.
 const USER_IDLE_THRESHOLD_SECONDS = 120;
 const STARTUP_RECHECK_DELAYS_MS = [3_000, 10_000, 25_000];
@@ -452,8 +454,29 @@ async function collectAndForwardSnapshot(requestId) {
   try {
     await readAndForwardSnapshot(requestId);
   } catch (error) {
+    if (chromeErrorCode(error) === "FORTUNEO_PAGE_UNREACHABLE" && activeSync?.requestId === requestId) {
+      await retryUnreachableFortuneo(activeSync);
+      return;
+    }
     await failActiveSync(requestId, error);
   }
+}
+
+// The tab shows Chrome's error page instead of Fortuneo: there is no Fortuneo session in it to lose,
+// so reload it until Fortuneo answers. The sync's 60-second timeout bounds the retries.
+async function retryUnreachableFortuneo(sync) {
+  sync.collecting = false;
+  sync.waitingForFortuneo = true;
+  sync.fortuneoLoadSlow = true;
+  sync.unreachableRetries = (sync.unreachableRetries ?? 0) + 1;
+  traceAuth(sync, "page-unreachable", { attempt: sync.unreachableRetries });
+  await setUi("running", "Fortuneo could not be reached; retrying…", []);
+  if (activeSync !== sync) return;
+  setTimeout(() => {
+    if (activeSync !== sync || sync.collecting || sync.fortuneoTabId === null) return;
+    // The tab's "complete" event after the reload resumes the read.
+    void chrome.tabs.reload(sync.fortuneoTabId).catch(() => {});
+  }, FORTUNEO_UNREACHABLE_RETRY_MS);
 }
 
 async function readAndForwardSnapshot(requestId) {
@@ -603,7 +626,7 @@ async function readAndForwardSnapshot(requestId) {
   try {
     response = await sendFortuneoMessage(tab.id, { type: FORTUNEO_COLLECT_MESSAGE, collectionId: collecting.collectionId, ...(fortuneoAccountPath(collecting.requestedFortuneoUrl) ? { accountPath: fortuneoAccountPath(collecting.requestedFortuneoUrl) } : {}) });
   } catch (error) {
-    if (chromeErrorCode(error) === "UNEXPECTED_ERROR") throw error;
+    if (["UNEXPECTED_ERROR", "FORTUNEO_PAGE_UNREACHABLE"].includes(chromeErrorCode(error))) throw error;
     response = { ok: false, error: chromeErrorCode(error) };
   }
   if (activeSync !== collecting) return;
@@ -962,7 +985,7 @@ function scheduleSyncTimeout(sync) {
         : timerDelayMs >= SYNC_IDLE_TIMEOUT_MS
           ? `Sync interrupted; the timeout check ran ${Math.round(timerDelayMs / 1000)} seconds late. The browser or computer may have been suspended. Sync again. ${fortuneoDetectionSummary(sync)}`
           : sync.fortuneoLoadSlow
-            ? "The Fortuneo page did not finish loading within 60 seconds. Check the internet connection, then sync again."
+            ? "Fortuneo could not be loaded within 60 seconds. Check the internet connection, then sync again."
             : `Sync stopped after 60 seconds without progress. ${fortuneoDetectionSummary(sync)}`;
     traceAuth(sync, "sync-timeout", { waitingForAuthentication: sync.waitingForAuthentication, timerDelayMs });
     void setUi("review", message, sync.waitingForAuthentication ? [] : ["SYNC_TIMEOUT"], null, sync.dryRun ? "preview" : "sync", sync.authTrace);
@@ -1244,6 +1267,7 @@ async function stopFortuneoCapture(sync = null, closeCreated = false) {
 function chromeErrorCode(error) {
   const message = error instanceof Error ? error.message : String(error);
   if (/No tab with id|Invalid tab/i.test(message)) return "FORTUNEO_TAB_CLOSED";
+  if (/is showing error page/i.test(message)) return "FORTUNEO_PAGE_UNREACHABLE";
   if (/Frame with ID .* was removed|frame.*removed|navigation|TAB_LOAD_TIMEOUT|message channel (?:is )?closed|back\/forward cache/i.test(message)) return "FORTUNEO_TAB_NAVIGATING";
   if (/Cannot access|permission|host permission/i.test(message)) return "FORTUNEO_TAB_ACCESS_DENIED";
   if (/Receiving end does not exist|Could not establish connection/i.test(message)) return "FORTUNEO_CONTENT_UNAVAILABLE";
